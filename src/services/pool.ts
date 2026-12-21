@@ -218,6 +218,26 @@ const fallbackBackingUsd = async (
   )
 }
 
+// The reserves at the build's SQS prices: each variant at its own price or
+// else the alloy's, in the units the pools API's TVL counts (every variant,
+// halted or not). null when the alloy is unpriced and a variant is too, so
+// the TVL cannot be checked.
+const sqsReservesUsd = (
+  reserveCoins: { currency: CurrencyAmount }[],
+  alloyDenom: string,
+  sqsPrices: Record<string, number>
+) => {
+  const alloyPrice = sqsAlloyPriceOf(sqsPrices, alloyDenom)
+  let usd = 0
+  for (const coin of reserveCoins) {
+    const price =
+      sqsPrices[coin.currency.currency.coinMinimalDenom] ?? alloyPrice
+    if (price === null) return null
+    usd += reserveValue(coin) * price
+  }
+  return usd
+}
+
 const withFrontendName = (
   asset: AssetWithDecimal | undefined,
   frontendName: string | undefined
@@ -292,7 +312,30 @@ const fillPoolOverview = async (
   const hasUnknownDecimals = reserveCoins.some(
     (c) => typeof c.currency.currency.coinDecimals !== "number"
   )
-  const tvlUsd = Number(market.totalFiatValueLocked.amount)
+  // The pools API's TVL is the SQS liquidity cap, which SQS reprices only in
+  // blocks that touch the pool. A pool nobody swaps with (a dead bridge's
+  // alloy) can keep a cap priced through a dust pool indefinitely: allPENGU
+  // held 10k PENGU.int3 (about $30) at a $12.8M cap, which cleared the dust
+  // cutoff and ranked it first. A TVL over twice the reserves' value at
+  // current SQS prices is replaced by that value.
+  let tvlUsd = Number(market.totalFiatValueLocked.amount)
+  const reservesUsd = migration
+    ? null
+    : sqsReservesUsd(reserveCoins, alloyDenom, sqsPrices)
+  if (
+    reservesUsd !== null &&
+    Number.isFinite(tvlUsd) &&
+    tvlUsd > reservesUsd * 2
+  ) {
+    console.warn(
+      `[fillPoolOverview] pool ${pool.id}: pools API TVL ${tvlUsd} is over twice its reserves at SQS prices (${reservesUsd}); using the reserves`
+    )
+    tvlUsd = reservesUsd
+    market.totalFiatValueLocked = {
+      ...market.totalFiatValueLocked,
+      amount: String(reservesUsd),
+    }
+  }
   const isBelowMinTvl =
     !migration &&
     Number.isFinite(tvlUsd) &&
